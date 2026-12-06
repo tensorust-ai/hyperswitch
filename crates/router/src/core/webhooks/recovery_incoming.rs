@@ -1359,8 +1359,7 @@ impl RevenueRecoveryAttempt {
                 attempted_at: recovery_attempt.created_at,
             },
             error_code.is_some(),
-        )
-        .filter(|_| is_merchant_initiated);
+        );
 
         let attempt_id = recovery_attempt.attempt_id.clone();
         let token_unit = PaymentProcessorTokenStatus {
@@ -1390,6 +1389,7 @@ impl RevenueRecoveryAttempt {
             account_update_history: None, // No prior account update history exists for freshly ingested tokens
             decision_threshold: None,
             previous_attempt_details,
+            last_merchant_transaction_at: None,
         };
 
         // Make the Redis call to store tokens

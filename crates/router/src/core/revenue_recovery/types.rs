@@ -49,7 +49,13 @@ use crate::{
     routes::SessionState,
     services::{self, connector_integration_interface::RouterDataConversion},
     types::{
-        self, api as api_types, api::payments as payments_types, domain, storage,
+        self, api as api_types,
+        api::payments as payments_types,
+        domain,
+        storage::{
+            self,
+            revenue_recovery_redis_operation::{LastFailureWrite, PreviousAttemptDetails},
+        },
         transformers::ForeignInto,
     },
     workflows::{
@@ -190,7 +196,8 @@ impl RevenueRecoveryPaymentIntentStatus {
                     &None,
                     &None,
                     &None,
-                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                    LastFailureWrite::Update,
+                    payment_attempt.created_at,
                     used_token.as_deref(),
                 )
                 .await;
@@ -267,7 +274,8 @@ impl RevenueRecoveryPaymentIntentStatus {
                     &None,
                     &None,
                     &None,
-                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                    LastFailureWrite::Update,
+                    payment_attempt.created_at,
                     used_token.as_deref(),
                 )
                 .await;
@@ -342,9 +350,7 @@ impl RevenueRecoveryPaymentIntentStatus {
 
                 // Written with the failed status by the payments core.
                 let previous_attempt_details =
-                    storage::revenue_recovery_redis_operation::PreviousAttemptDetails::from(
-                        &psync_response.payment_attempt,
-                    );
+                    PreviousAttemptDetails::from(&psync_response.payment_attempt);
 
                 // update the status of token in redis
                 let _update_error_code = storage::revenue_recovery_redis_operation::RedisTokenManager::update_payment_processor_token_error_code_from_process_tracker(
@@ -353,7 +359,8 @@ impl RevenueRecoveryPaymentIntentStatus {
                     &error_code,
                     &is_hard_decline,
                     &Some(previous_attempt_details),
-                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                    LastFailureWrite::Update,
+                    previous_attempt_details.attempted_at,
                     used_token.as_deref(),
                 )
                 .await;
@@ -633,7 +640,8 @@ impl Action {
                         &None,
                         &None,
                         &None,
-                        storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                        LastFailureWrite::Update,
+                        payment_data.payment_attempt.created_at,
                         Some(&scheduled_token.payment_processor_token_details.payment_processor_token),
                     )
                     .await;
@@ -688,7 +696,8 @@ impl Action {
                         &None,
                         &None,
                         &None,
-                        storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                        LastFailureWrite::Update,
+                        payment_data.payment_attempt.created_at,
                         Some(&scheduled_token.payment_processor_token_details.payment_processor_token),
                     )
                     .await;
@@ -752,9 +761,7 @@ impl Action {
 
                         // The code was written with the failed status by the payments core.
                         let previous_attempt_details =
-                            storage::revenue_recovery_redis_operation::PreviousAttemptDetails::from(
-                                &payment_data.payment_attempt,
-                            );
+                            PreviousAttemptDetails::from(&payment_data.payment_attempt);
 
                         let _update_connector_customer_id = storage::revenue_recovery_redis_operation::RedisTokenManager::update_payment_processor_token_error_code_from_process_tracker(
                         state,
@@ -762,7 +769,8 @@ impl Action {
                         &error_code,
                         &is_hard_decline,
                         &Some(previous_attempt_details),
-                        storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                        LastFailureWrite::Update,
+                        previous_attempt_details.attempted_at,
                         Some(&scheduled_token
                             .payment_processor_token_details
                             .payment_processor_token)
@@ -1034,7 +1042,8 @@ impl Action {
                     &None,
                     &None,
                     &None,
-                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                    LastFailureWrite::Update,
+                    payment_attempt.created_at,
                     used_token.as_deref(),
                 )
                 .await;
@@ -1063,7 +1072,8 @@ impl Action {
                     &None,
                     &None,
                     &None,
-                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                    LastFailureWrite::Update,
+                    payment_attempt.created_at,
                     used_token.as_deref(),
                 )
                 .await;
@@ -1086,9 +1096,7 @@ impl Action {
                     // The synced attempt, not the `payment_attempt` passed in: that copy predates
                     // the sync, so it lacks the code written with the sync's status update.
                     let previous_attempt_details =
-                        storage::revenue_recovery_redis_operation::PreviousAttemptDetails::from(
-                            &payment_data.payment_attempt,
-                        );
+                        PreviousAttemptDetails::from(&payment_data.payment_attempt);
 
                     let _update_error_code = storage::revenue_recovery_redis_operation::RedisTokenManager::update_payment_processor_token_error_code_from_process_tracker(
                             state,
@@ -1096,7 +1104,8 @@ impl Action {
                             &error_code,
                             &is_hard_decline,
                             &Some(previous_attempt_details),
-                            storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
+                            LastFailureWrite::Update,
+                            previous_attempt_details.attempted_at,
                             used_token.as_deref(),
                         )
                         .await;
