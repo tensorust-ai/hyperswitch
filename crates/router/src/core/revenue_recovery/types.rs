@@ -189,6 +189,8 @@ impl RevenueRecoveryPaymentIntentStatus {
                     &connector_customer_id,
                     &None,
                     &None,
+                    &None,
+                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                     used_token.as_deref(),
                 )
                 .await;
@@ -264,6 +266,8 @@ impl RevenueRecoveryPaymentIntentStatus {
                     &connector_customer_id,
                     &None,
                     &None,
+                    &None,
+                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                     used_token.as_deref(),
                 )
                 .await;
@@ -336,12 +340,20 @@ impl RevenueRecoveryPaymentIntentStatus {
                     .await
                     .ok();
 
+                // Written with the failed status by the payments core.
+                let previous_attempt_details =
+                    storage::revenue_recovery_redis_operation::PreviousAttemptDetails::from(
+                        &psync_response.payment_attempt,
+                    );
+
                 // update the status of token in redis
                 let _update_error_code = storage::revenue_recovery_redis_operation::RedisTokenManager::update_payment_processor_token_error_code_from_process_tracker(
                     state,
                     &connector_customer_id,
                     &error_code,
                     &is_hard_decline,
+                    &Some(previous_attempt_details),
+                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                     used_token.as_deref(),
                 )
                 .await;
@@ -354,12 +366,6 @@ impl RevenueRecoveryPaymentIntentStatus {
                 )
                 .await;
 
-                // Written with the failed status by the payments core.
-                let reopened_standardised_error_code = psync_response
-                    .payment_attempt
-                    .error
-                    .as_ref()
-                    .and_then(|error| error.standardised_code);
                 Box::pin(reopen_calculate_workflow_on_payment_failure(
                     state,
                     &process_tracker,
@@ -368,7 +374,7 @@ impl RevenueRecoveryPaymentIntentStatus {
                     payment_intent,
                     revenue_recovery_payment_data,
                     psync_response.payment_attempt.get_id(),
-                    reopened_standardised_error_code,
+                    previous_attempt_details.standardised_error_code,
                 ))
                 .await?;
             }
@@ -626,6 +632,8 @@ impl Action {
                         &connector_customer_id,
                         &None,
                         &None,
+                        &None,
+                        storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                         Some(&scheduled_token.payment_processor_token_details.payment_processor_token),
                     )
                     .await;
@@ -679,6 +687,8 @@ impl Action {
                         &connector_customer_id,
                         &None,
                         &None,
+                        &None,
+                        storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                         Some(&scheduled_token.payment_processor_token_details.payment_processor_token),
                     )
                     .await;
@@ -740,11 +750,19 @@ impl Action {
                         .await
                         .ok();
 
+                        // The code was written with the failed status by the payments core.
+                        let previous_attempt_details =
+                            storage::revenue_recovery_redis_operation::PreviousAttemptDetails::from(
+                                &payment_data.payment_attempt,
+                            );
+
                         let _update_connector_customer_id = storage::revenue_recovery_redis_operation::RedisTokenManager::update_payment_processor_token_error_code_from_process_tracker(
                         state,
                         &connector_customer_id,
                         &error_code,
                         &is_hard_decline,
+                        &Some(previous_attempt_details),
+                        storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                         Some(&scheduled_token
                             .payment_processor_token_details
                             .payment_processor_token)
@@ -760,13 +778,7 @@ impl Action {
     )
     .await;
 
-                        // Reopen calculate workflow on payment failure. The code was written with
-                        // the failed status by the payments core.
-                        let reopened_standardised_error_code = payment_data
-                            .payment_attempt
-                            .error
-                            .as_ref()
-                            .and_then(|error| error.standardised_code);
+                        // Reopen calculate workflow on payment failure
                         Box::pin(reopen_calculate_workflow_on_payment_failure(
                             state,
                             process,
@@ -775,7 +787,7 @@ impl Action {
                             payment_intent,
                             revenue_recovery_payment_data,
                             latest_attempt_id,
-                            reopened_standardised_error_code,
+                            previous_attempt_details.standardised_error_code,
                         ))
                         .await?;
 
@@ -1021,6 +1033,8 @@ impl Action {
                     &connector_customer_id,
                     &None,
                     &None,
+                    &None,
+                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                     used_token.as_deref(),
                 )
                 .await;
@@ -1048,6 +1062,8 @@ impl Action {
                     &connector_customer_id,
                     &None,
                     &None,
+                    &None,
+                    storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                     used_token.as_deref(),
                 )
                 .await;
@@ -1067,11 +1083,20 @@ impl Action {
                             .await
                             .ok();
 
+                    // The synced attempt, not the `payment_attempt` passed in: that copy predates
+                    // the sync, so it lacks the code written with the sync's status update.
+                    let previous_attempt_details =
+                        storage::revenue_recovery_redis_operation::PreviousAttemptDetails::from(
+                            &payment_data.payment_attempt,
+                        );
+
                     let _update_error_code = storage::revenue_recovery_redis_operation::RedisTokenManager::update_payment_processor_token_error_code_from_process_tracker(
                             state,
                             &connector_customer_id,
                             &error_code,
                             &is_hard_decline,
+                            &Some(previous_attempt_details),
+                            storage::revenue_recovery_redis_operation::LastFailureWrite::Update,
                             used_token.as_deref(),
                         )
                         .await;
@@ -1085,13 +1110,6 @@ impl Action {
                     .await;
 
                     // Reopen calculate workflow on payment failure
-                    // The synced attempt, not the `payment_attempt` passed in: that copy predates
-                    // the sync, so it lacks the code written with the sync's status update.
-                    let reopened_standardised_error_code = payment_data
-                        .payment_attempt
-                        .error
-                        .as_ref()
-                        .and_then(|error| error.standardised_code);
                     Box::pin(reopen_calculate_workflow_on_payment_failure(
                         state,
                         process,
@@ -1100,7 +1118,7 @@ impl Action {
                         payment_intent,
                         revenue_recovery_payment_data,
                         payment_attempt.get_id(),
-                        reopened_standardised_error_code,
+                        previous_attempt_details.standardised_error_code,
                     ))
                     .await?;
 

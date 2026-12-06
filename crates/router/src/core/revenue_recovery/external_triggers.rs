@@ -52,7 +52,8 @@ use crate::{
     types::{
         api as api_types, domain,
         storage::{
-            self, revenue_recovery as pcr, revenue_recovery_redis_operation::RedisTokenManager,
+            self, revenue_recovery as pcr,
+            revenue_recovery_redis_operation::{LastFailureWrite, RedisTokenManager},
         },
     },
     workflows::revenue_recovery::{self as revenue_recovery_workflow, RetryTiming},
@@ -243,6 +244,13 @@ async fn reset_card_history_after_a_charge(state: &SessionState, request: &Recov
                     request.connector_customer_id.peek(),
                     &None,
                     &None,
+                    &None,
+                    LastFailureWrite::for_transaction(
+                        hyperswitch_domain_models::revenue_recovery::is_merchant_initiated(
+                            request.customer_present,
+                            request.setup_future_usage,
+                        ),
+                    ),
                     Some(
                         payment_method_data
                             .primary_processor_payment_method_token
