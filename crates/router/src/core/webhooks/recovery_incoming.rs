@@ -43,8 +43,8 @@ use crate::{
         storage::{
             revenue_recovery as storage_revenue_recovery,
             revenue_recovery_redis_operation::{
-                LastFailureWrite, PaymentProcessorTokenDetails, PaymentProcessorTokenStatus,
-                PreviousAttemptDetails, RedisTokenManager,
+                CustomerPaymentRecord, LastFailureWrite, PaymentProcessorTokenDetails,
+                PaymentProcessorTokenStatus, PreviousAttemptDetails, RedisTokenManager,
             },
         },
         transformers::ForeignFrom,
@@ -1118,6 +1118,21 @@ impl RevenueRecoveryAttempt {
                 ),
             }
         }
+        let customer_payments = customer_attempt_failure
+            .filter(|_| is_paid_in_full)
+            .and_then(|failure| {
+                let customer_payments = CustomerPaymentRecord::for_customer_payment(
+                    recovery_attempt.created_at,
+                    failure.attempted_at,
+                );
+                if customer_payments.is_none() {
+                    logger::info!(
+                        "card customer payments not updated: the payment came within 24 hours of \
+                         the failure, or 720 hours or more after it"
+                    );
+                }
+                customer_payments
+            });
 
         let response = (recovery_attempt, updated_recovery_intent);
 
@@ -1126,6 +1141,7 @@ impl RevenueRecoveryAttempt {
                 state,
                 &response.0,
                 gsm_record.as_ref(),
+                customer_payments,
                 revenue_recovery::is_merchant_initiated(customer_present, setup_future_usage),
             )
             .await
@@ -1489,6 +1505,7 @@ impl RevenueRecoveryAttempt {
         state: &SessionState,
         recovery_attempt: &revenue_recovery::RecoveryPaymentAttempt,
         gsm_record: Option<&GatewayStatusMap>,
+        customer_payments: Option<CustomerPaymentRecord>,
         is_merchant_initiated: bool,
     ) -> CustomResult<(), errors::RevenueRecoveryError> {
         let revenue_recovery_attempt_data = &self.0;
@@ -1535,6 +1552,13 @@ impl RevenueRecoveryAttempt {
             LastFailureWrite::Keep
         };
 
+        if let Some(customer_payments) = &customer_payments {
+            logger::info!(
+                customer_payments = ?customer_payments.recent_payments,
+                "card customer payments: recording a customer payment"
+            );
+        }
+
         let attempt_id = recovery_attempt.attempt_id.clone();
         let token_unit = PaymentProcessorTokenStatus {
             error_code,
@@ -1564,6 +1588,7 @@ impl RevenueRecoveryAttempt {
             decision_threshold: None,
             previous_attempt_details,
             last_merchant_transaction_at: None,
+            customer_payments,
         };
 
         // Make the Redis call to store tokens

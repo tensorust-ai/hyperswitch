@@ -189,7 +189,7 @@ impl EventSlots {
 }
 
 /// Whole hours from `previous_failure_at` to `retry_at`, when that is a slot of `family`.
-fn delta_hours_slot(
+pub fn delta_hours_slot(
     family: SlotFamily,
     previous_failure_at: PrimitiveDateTime,
     retry_at: PrimitiveDateTime,
