@@ -1,0 +1,41 @@
+# Spell check for a branch of this fork. Upstream's whole-repo `typos` job reports the same ~240 findings on
+# juspay/hyperswitch main itself, so this run requires (1) the pinned critical-directory check that upstream's
+# "Spell check specific critical directories" job runs to pass, and (2) the branch to add no findings over upstream main.
+name: tensorust-fork-typos
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to test
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  typos:
+    name: Spell check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", path: branch, persist-credentials: false }
+      - uses: actions/checkout@v7.0.1
+        with: { repository: juspay/hyperswitch, ref: main, path: upstream, persist-credentials: false }
+      - name: Install typos v1.48.0 (the version upstream pins)
+        run: |
+          curl -fsSL https://github.com/crate-ci/typos/releases/download/v1.48.0/typos-v1.48.0-x86_64-unknown-linux-musl.tar.gz | tar xz ./typos
+          sudo mv typos /usr/local/bin/typos
+      - name: Critical directories (upstream's required spell check)
+        working-directory: branch
+        run: typos api-reference/ crates/api_models/ crates/common_utils/ crates/common_enums/ crates/diesel_models/ migrations/ v2_migrations/ v2_compatible_migrations/ config/ docs/
+      - name: Whole repository adds no findings over upstream main
+        run: |
+          b=$(cd branch && typos --format brief . | wc -l || true)
+          u=$(cd upstream && typos --format brief . | wc -l || true)
+          echo "findings: branch=$b upstream-main=$u"
+          # Compare file + finding without line numbers (edits elsewhere in a file shift them).
+          (cd branch && typos --format brief . | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort) > b.txt || true
+          (cd upstream && typos --format brief . | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort) > u.txt || true
+          comm -23 b.txt u.txt | tee new.txt
+          test "$b" -le "$u" && test ! -s new.txt
