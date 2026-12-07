@@ -164,6 +164,7 @@ async fn persist_node(
     match persisted {
         Some(()) => logger::info!(
             cluster_key = %event.key.as_db_string(),
+            families = ?event_families(event),
             success = event.success,
             "revenue_recovery_retry_stats outcome recorded"
         ),
@@ -171,10 +172,21 @@ async fn persist_node(
         // acceptable for best-effort stats.
         None => logger::warn!(
             cluster_key = %event.key.as_db_string(),
+            families = ?event_families(event),
             "revenue_recovery_retry_stats: lock contended after retries, skipping this update"
         ),
     }
     Ok(())
+}
+
+/// The slot families `event` adds to.
+fn event_families(event: &RetryOutcomeEvent) -> Vec<&'static str> {
+    event
+        .delta
+        .updates
+        .iter()
+        .map(|(family, _)| family.name())
+        .collect()
 }
 
 async fn merge_and_write(

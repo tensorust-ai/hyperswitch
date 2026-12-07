@@ -93,6 +93,30 @@ impl RetryOutcomeEvent {
             card_last_failure.map(|failure| failure.attempted_at),
         )
     }
+
+    /// Build an event from a customer-initiated attempt with a card, under the error code of
+    /// `failure`, the card's stored last merchant-initiated failure: one attempt in
+    /// `customer_delta_hours` at the hours since it and in `customer_dow`, `customer_dom` and
+    /// `customer_hod` at the attempt's time (UTC), a success when it paid in full. `None` when it
+    /// is not 0..=719 hours after.
+    pub fn from_customer_attempt(
+        failure: PreviousAttemptDetails,
+        attempted_at: PrimitiveDateTime,
+        paid_in_full: bool,
+    ) -> Option<Self> {
+        let attempted_at = attempted_at.min(common_utils::date_time::now());
+        let error_code_dim = match failure.standardised_error_code {
+            Some(code) => Dim::Val(code),
+            None => Dim::Unknown,
+        };
+        StatsDelta::for_customer_attempt(failure.attempted_at, attempted_at, paid_in_full).map(
+            |delta| Self {
+                key: RetryStatsClusterKey::leaf(error_code_dim, Dim::Unknown, Dim::Unknown),
+                delta,
+                success: paid_in_full,
+            },
+        )
+    }
 }
 
 /// Resolve the standardised error code from an attempt
