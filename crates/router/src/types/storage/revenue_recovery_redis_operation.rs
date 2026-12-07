@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use api_models::revenue_recovery_data_backfill::{self, AccountUpdateHistoryRecord, RedisKeyType};
-use common_enums::enums::CardNetwork;
+use common_enums::enums::{AttemptStatus, CardNetwork, StandardisedCode};
 use common_utils::{date_time, errors::CustomResult, id_type};
 use error_stack::ResultExt;
-use hyperswitch_domain_models::mandates;
+use hyperswitch_domain_models::{mandates, payments::payment_attempt::PaymentAttempt};
 use hyperswitch_masking::{ExposeInterface, PeekInterface, Secret};
 use redis_interface::{DelReply, SetnxReply};
 use router_env::{instrument, logger, tracing};
@@ -54,6 +54,120 @@ pub struct PaymentProcessorTokenStatus {
     pub account_update_history: Option<Vec<AccountUpdateHistoryRecord>>,
     /// Previous Decision threshold for selecting the best slot
     pub decision_threshold: Option<f64>,
+    /// The card's last merchant-initiated transaction when it failed, none when it was charged or
+    /// none was recorded; `last_merchant_transaction_at` tells these apart
+    #[serde(default, deserialize_with = "deserialize_or_none")]
+    pub previous_attempt_details: Option<PreviousAttemptDetails>,
+    /// When the card's last merchant-initiated transaction was made
+    #[serde(default, deserialize_with = "deserialize_or_none")]
+    pub last_merchant_transaction_at: Option<PrimitiveDateTime>,
+}
+
+impl PaymentProcessorTokenStatus {
+    /// Writes a merchant-initiated transaction made at `transaction_at` to the card: `failure`, none
+    /// for a charge, becomes its last failure, unless the card holds a later transaction. Times
+    /// later than now are recorded as now.
+    fn record_merchant_transaction(
+        &mut self,
+        failure: Option<PreviousAttemptDetails>,
+        transaction_at: PrimitiveDateTime,
+    ) {
+        let transaction_at = transaction_at.min(date_time::now());
+        let is_latest = self
+            .last_merchant_transaction_at
+            .is_none_or(|stored_at| transaction_at >= stored_at);
+        if is_latest {
+            self.previous_attempt_details = failure.map(|failure| PreviousAttemptDetails {
+                attempted_at: failure.attempted_at.min(transaction_at),
+                ..failure
+            });
+            self.last_merchant_transaction_at = Some(transaction_at);
+        }
+    }
+}
+
+/// Reads a field of a card's record as none when it does not parse, so the card keeps the rest of
+/// its record.
+fn deserialize_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value)
+        .map_err(|error| {
+            logger::warn!(
+                ?error,
+                field_type = std::any::type_name::<T>(),
+                "card record field does not parse; reading none"
+            )
+        })
+        .ok()
+        .flatten())
+}
+
+/// A failed charge of a card
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviousAttemptDetails {
+    /// Standardised error code of that failure, absent when GSM has no mapping for it
+    pub standardised_error_code: Option<StandardisedCode>,
+    /// When that charge was made
+    pub attempted_at: PrimitiveDateTime,
+}
+
+impl PreviousAttemptDetails {
+    /// The failure a recorded attempt leaves on its card: none for a charge, `failure` for a
+    /// terminal failure, and for any other status `failure` only when an error code was reported.
+    pub fn for_recorded_attempt(
+        attempt_status: AttemptStatus,
+        failure: Self,
+        is_reported_with_error_code: bool,
+    ) -> Option<Self> {
+        match attempt_status {
+            AttemptStatus::Charged | AttemptStatus::PartialCharged => None,
+            status if status.is_payment_terminal_failure() => Some(failure),
+            _ => is_reported_with_error_code.then_some(failure),
+        }
+    }
+}
+
+/// What a write of a stored card's record does to the card's last failure
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastFailureWrite {
+    /// A merchant-initiated transaction with a known outcome, made at `transaction_at`: its failure
+    /// replaces the card's, or a charge clears it, when it is at least as new as the card's last
+    /// merchant-initiated transaction
+    Update { transaction_at: PrimitiveDateTime },
+    /// Any other write: the card's last failure stays as stored
+    Keep,
+}
+
+impl LastFailureWrite {
+    /// `Update` at `transaction_at` for a merchant-initiated transaction with a known outcome,
+    /// `Keep` otherwise.
+    pub fn for_transaction(
+        is_merchant_initiated: bool,
+        is_outcome_known: bool,
+        transaction_at: PrimitiveDateTime,
+    ) -> Self {
+        if is_merchant_initiated && is_outcome_known {
+            Self::Update { transaction_at }
+        } else {
+            Self::Keep
+        }
+    }
+}
+
+impl From<&PaymentAttempt> for PreviousAttemptDetails {
+    fn from(attempt: &PaymentAttempt) -> Self {
+        Self {
+            standardised_error_code: attempt
+                .error
+                .as_ref()
+                .and_then(|error| error.standardised_code),
+            attempted_at: attempt.created_at,
+        }
+    }
 }
 
 impl From<&PaymentProcessorTokenDetails> for api_models::payments::AdditionalCardInfo {
@@ -85,7 +199,7 @@ impl From<&PaymentProcessorTokenDetails> for api_models::payments::AdditionalCar
 
 fn parse_datetime_key<'de, D>(deserializer: D) -> Result<HashMap<PrimitiveDateTime, i32>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
     let raw: HashMap<String, i32> = HashMap::deserialize(deserializer)?;
     let mut parsed = HashMap::new();
@@ -593,6 +707,7 @@ impl RedisTokenManager {
         state: &SessionState,
         connector_customer_id: &str,
         token_data: PaymentProcessorTokenStatus,
+        last_failure_write: LastFailureWrite,
     ) -> CustomResult<bool, errors::StorageError> {
         let mut token_map =
             Self::get_connector_customer_payment_processor_tokens(state, connector_customer_id)
@@ -643,6 +758,13 @@ impl RedisTokenManager {
                     token_data.payment_processor_token_details.clone();
                 existing_token.payment_processor_token_details.card_network = card_network;
 
+                if let LastFailureWrite::Update { transaction_at } = last_failure_write {
+                    existing_token.record_merchant_transaction(
+                        token_data.previous_attempt_details,
+                        transaction_at,
+                    );
+                }
+
                 existing_token
                     .modified_at
                     .zip(last_external_attempt_at)
@@ -667,7 +789,16 @@ impl RedisTokenManager {
                     });
             })
             .or_else(|| {
-                token_map.insert(token_id.clone(), token_data);
+                let failure = token_data.previous_attempt_details;
+                let mut new_token = PaymentProcessorTokenStatus {
+                    previous_attempt_details: None,
+                    last_merchant_transaction_at: None,
+                    ..token_data
+                };
+                if let LastFailureWrite::Update { transaction_at } = last_failure_write {
+                    new_token.record_merchant_transaction(failure, transaction_at);
+                }
+                token_map.insert(token_id.clone(), new_token);
                 None
             });
 
@@ -692,6 +823,8 @@ impl RedisTokenManager {
         connector_customer_id: &str,
         error_code: &Option<String>,
         is_hard_decline: &Option<bool>,
+        previous_attempt_details: &Option<PreviousAttemptDetails>,
+        last_failure_write: LastFailureWrite,
         payment_processor_token_id: Option<&str>,
     ) -> CustomResult<bool, errors::StorageError> {
         let now_utc = date_time::now().assume_utc();
@@ -710,19 +843,30 @@ impl RedisTokenManager {
                             .payment_processor_token
                             == token_id
                     })
-                    .map(|status| PaymentProcessorTokenStatus {
-                        payment_processor_token_details: status
-                            .payment_processor_token_details
-                            .clone(),
-                        inserted_by_attempt_id: status.inserted_by_attempt_id.clone(),
-                        error_code: error_code.clone(),
-                        daily_retry_history: status.daily_retry_history.clone(),
-                        scheduled_at: None,
-                        is_hard_decline: *is_hard_decline,
-                        modified_at: Some(date_time::now()),
-                        is_active: status.is_active,
-                        account_update_history: status.account_update_history.clone(),
-                        decision_threshold: status.decision_threshold,
+                    .map(|status| {
+                        let mut token = PaymentProcessorTokenStatus {
+                            payment_processor_token_details: status
+                                .payment_processor_token_details
+                                .clone(),
+                            inserted_by_attempt_id: status.inserted_by_attempt_id.clone(),
+                            error_code: error_code.clone(),
+                            daily_retry_history: status.daily_retry_history.clone(),
+                            scheduled_at: None,
+                            is_hard_decline: *is_hard_decline,
+                            modified_at: Some(date_time::now()),
+                            is_active: status.is_active,
+                            account_update_history: status.account_update_history.clone(),
+                            decision_threshold: status.decision_threshold,
+                            previous_attempt_details: status.previous_attempt_details,
+                            last_merchant_transaction_at: status.last_merchant_transaction_at,
+                        };
+                        if let LastFailureWrite::Update { transaction_at } = last_failure_write {
+                            token.record_merchant_transaction(
+                                *previous_attempt_details,
+                                transaction_at,
+                            );
+                        }
+                        token
                     })
             }
             None => None,
@@ -801,6 +945,8 @@ impl RedisTokenManager {
                 is_active: status.is_active,
                 account_update_history: status.account_update_history.clone(),
                 decision_threshold: status.decision_threshold,
+                previous_attempt_details: status.previous_attempt_details,
+                last_merchant_transaction_at: status.last_merchant_transaction_at,
             };
             updated_tokens_map.insert(token_id, updated_status);
         }
@@ -850,6 +996,8 @@ impl RedisTokenManager {
                     is_active: status.is_active,
                     account_update_history: status.account_update_history.clone(),
                     decision_threshold: decision_threshold.or(status.decision_threshold),
+                    previous_attempt_details: status.previous_attempt_details,
+                    last_merchant_transaction_at: status.last_merchant_transaction_at,
                 });
 
         match updated_token {
@@ -1388,6 +1536,7 @@ impl AccountUpdaterAction {
                     state,
                     customer_id,
                     updated_token,
+                    LastFailureWrite::Keep,
                 )
                 .await?;
 
@@ -1431,10 +1580,17 @@ impl AccountUpdaterAction {
                         )),
                     }]),
                     decision_threshold: None,
+                    previous_attempt_details: None,
+                    last_merchant_transaction_at: None,
                 };
 
-                RedisTokenManager::upsert_payment_processor_token(state, customer_id, new_token)
-                    .await?;
+                RedisTokenManager::upsert_payment_processor_token(
+                    state,
+                    customer_id,
+                    new_token,
+                    LastFailureWrite::Keep,
+                )
+                .await?;
                 logger::info!("Successfully updated token with new token information.")
             }
             Self::ExpiryUpdate(updated_mandate_details) => {
@@ -1478,6 +1634,7 @@ impl AccountUpdaterAction {
                     state,
                     customer_id,
                     updated_token,
+                    LastFailureWrite::Keep,
                 )
                 .await?;
 
