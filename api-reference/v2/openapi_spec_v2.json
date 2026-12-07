@@ -4924,7 +4924,7 @@
           "Revenue Recovery"
         ],
         "summary": "Revenue Recovery - Create",
-        "description": "Record a transaction made outside of Hyperswitch against an invoice.",
+        "description": "Record a transaction made outside of Hyperswitch against an invoice. Under Schedule Only\nRecovery, a `failure` transaction must carry `error`.",
         "operationId": "Create a Revenue Recovery Payment",
         "parameters": [
           {
@@ -5093,6 +5093,16 @@
           },
           "404": {
             "description": "Resource missing"
+          },
+          "422": {
+            "description": "Fields that contradict each other: `amount_captured` does not match `transaction_status`, under Schedule Only Recovery a `failure` transaction has no `error`, under Fully Managed Recovery the first transaction of an invoice has no `payment_method_data`, or under Schedule Only Recovery `billing_started_at` ends the grace period after the latest supported date",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericErrorResponseOpenApi"
+                }
+              }
+            }
           },
           "500": {
             "description": "Internal server error"

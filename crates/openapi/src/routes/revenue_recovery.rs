@@ -24,7 +24,8 @@ pub async fn revenue_recovery_pt_retrieve_api() {}
 #[cfg(feature = "v2")]
 /// Revenue Recovery - Create
 ///
-/// Record a transaction made outside of Hyperswitch against an invoice.
+/// Record a transaction made outside of Hyperswitch against an invoice. Under Schedule Only
+/// Recovery, a `failure` transaction must carry `error`.
 #[utoipa::path(
     post,
     path = "/v2/recovery",
@@ -176,6 +177,7 @@ pub async fn revenue_recovery_pt_retrieve_api() {}
         ),
         (status = 400, description = "Missing or invalid mandatory fields, or, under Fully Managed Recovery, the invoice takes no more transactions", body = GenericErrorResponseOpenApi),
         (status = 404, description = "Resource missing"),
+        (status = 422, description = "Fields that contradict each other: `amount_captured` does not match `transaction_status`, under Schedule Only Recovery a `failure` transaction has no `error`, under Fully Managed Recovery the first transaction of an invoice has no `payment_method_data`, or under Schedule Only Recovery `billing_started_at` ends the grace period after the latest supported date", body = GenericErrorResponseOpenApi),
         (status = 500, description = "Internal server error"),
     ),
     tag = "Revenue Recovery",
