@@ -1025,23 +1025,29 @@ impl RevenueRecoveryAttempt {
                 }
             }?;
 
-        // The invoice's last error code is for its card, so a transaction the merchant reported on
-        // another card is not counted against it.
-        let invoice_card = payment_intent
+        // Only retries are counted: merchant-initiated transactions after the invoice's first one,
+        // which has no recovery metadata yet. A transaction the merchant reported must also be made
+        // with the invoice's card.
+        let invoice_recovery_metadata = payment_intent
             .feature_metadata
             .as_ref()
-            .and_then(|feature_metadata| feature_metadata.revenue_recovery.as_ref())
-            .map(|recovery_metadata| {
-                &recovery_metadata
-                    .billing_connector_payment_details
-                    .payment_processor_token
-            });
+            .and_then(|feature_metadata| feature_metadata.revenue_recovery.as_ref());
+        let is_merchant_retry = invoice_recovery_metadata.is_some()
+            && revenue_recovery::is_merchant_initiated(customer_present, setup_future_usage);
+        let invoice_card = invoice_recovery_metadata.map(|recovery_metadata| {
+            &recovery_metadata
+                .billing_connector_payment_details
+                .payment_processor_token
+        });
         let is_on_invoice_card = !matches!(
             connector_details,
             common_types::payments::RecoveryConnectorDetails::ReportedByMerchant { .. }
         ) || invoice_card
             .is_none_or(|card| self.0.processor_payment_method_token.as_ref() == Some(card));
-        if recovery_attempt.attempt_status.is_terminal_status() && is_on_invoice_card {
+        if recovery_attempt.attempt_status.is_terminal_status()
+            && is_merchant_retry
+            && is_on_invoice_card
+        {
             let card_last_failure = RedisTokenManager::get_previous_attempt_details(
                 state,
                 &self.0.connector_customer_id,
@@ -1054,10 +1060,7 @@ impl RevenueRecoveryAttempt {
                         .created_at
                         .min(common_utils::date_time::now())
             });
-            let invoice_last_failure_code = payment_intent
-                .feature_metadata
-                .as_ref()
-                .and_then(|feature_metadata| feature_metadata.revenue_recovery.as_ref())
+            let invoice_last_failure_code = invoice_recovery_metadata
                 .and_then(|recovery_metadata| recovery_metadata.last_failure_code)
                 .filter(|_| !is_card_failure_later);
             retry_stats::RetryOutcomeEvent::from_retry_outcome(
