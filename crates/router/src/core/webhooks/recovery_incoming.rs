@@ -1042,13 +1042,28 @@ impl RevenueRecoveryAttempt {
         ) || invoice_card
             .is_none_or(|card| self.0.processor_payment_method_token.as_ref() == Some(card));
         if recovery_attempt.attempt_status.is_terminal_status() && is_on_invoice_card {
+            let card_last_failure = RedisTokenManager::get_previous_attempt_details(
+                state,
+                &self.0.connector_customer_id,
+                self.0.processor_payment_method_token.as_deref(),
+            )
+            .await;
+            let is_card_failure_later = card_last_failure.is_some_and(|failure| {
+                failure.attempted_at
+                    > recovery_attempt
+                        .created_at
+                        .min(common_utils::date_time::now())
+            });
+            let invoice_last_failure_code = payment_intent
+                .feature_metadata
+                .as_ref()
+                .and_then(|feature_metadata| feature_metadata.revenue_recovery.as_ref())
+                .and_then(|recovery_metadata| recovery_metadata.last_failure_code)
+                .filter(|_| !is_card_failure_later);
             retry_stats::RetryOutcomeEvent::from_retry_outcome(
                 recovery_attempt.created_at,
-                payment_intent
-                    .feature_metadata
-                    .as_ref()
-                    .and_then(|feature_metadata| feature_metadata.revenue_recovery.as_ref())
-                    .and_then(|recovery_metadata| recovery_metadata.last_failure_code),
+                card_last_failure,
+                invoice_last_failure_code,
                 matches!(
                     recovery_attempt.attempt_status,
                     common_enums::AttemptStatus::Charged
