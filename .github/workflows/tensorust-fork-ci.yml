@@ -1,0 +1,188 @@
+# Fork CI for tensorust-ai/hyperswitch: the upstream PR checks (CI-pr.yml, validate-openapi-spec.yml,
+# wasm-bulild-check.yml) run on Juspay's self-hosted runners, so this workflow repeats the same commands on
+# GitHub-hosted runners for a branch of this fork, plus the connector's unit and sandbox tests.
+name: tensorust-fork-ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to test
+        required: true
+      connector:
+        description: Connector whose tests to run
+        required: true
+        default: tensorustpay
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  RUST_BACKTRACE: short
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  formatting:
+    name: Check formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: nightly, components: rustfmt }
+      - run: cargo +nightly fmt --all --check
+
+  typos:
+    name: Spell check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: crate-ci/typos@master
+      - uses: crate-ci/typos@v1.48.0
+        with:
+          files: |
+            api-reference/
+            crates/api_models/
+            crates/common_utils/
+            crates/common_enums/
+            crates/diesel_models/
+            migrations/
+            v2_migrations/
+            v2_compatible_migrations/
+            config/
+            docs/
+
+  check-msrv:
+    name: Check compilation on MSRV toolchain
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: rui314/setup-mold@v1
+        with: { make-default: true }
+      - name: Get rust version from Cargo.toml
+        run: echo "rust_version=$(yq -oy '.workspace.package.rust-version' Cargo.toml)" >> $GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "${{ env.rust_version }}" }
+      - uses: arduino/setup-protoc@v3.0.0
+        with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: cargo check --features "release"
+        env: { CARGO_BUILD_JOBS: 3 }
+
+  clippy:
+    name: Run clippy (v1, redis-rs and fred backends)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: rui314/setup-mold@v1
+        with: { make-default: true }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable 2 weeks ago, components: clippy }
+      - uses: arduino/setup-protoc@v3.0.0
+        with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: taiki-e/install-action@v2.90.8
+        with: { tool: just, checksum: true }
+      - run: just clippy
+        env: { CARGO_BUILD_JOBS: 3 }
+      - run: just clippy fred
+        env: { CARGO_BUILD_JOBS: 3 }
+
+  check-v2:
+    name: Check compilation for V2 features
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: rui314/setup-mold@v1
+        with: { make-default: true }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable 2 weeks ago, components: clippy }
+      - uses: arduino/setup-protoc@v3.0.0
+        with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: taiki-e/install-action@v2.90.8
+        with: { tool: just, checksum: true }
+      - run: just clippy_v2
+        env: { CARGO_BUILD_JOBS: 3 }
+      - run: just clippy_v2 fred
+        env: { CARGO_BUILD_JOBS: 3 }
+
+  openapi:
+    name: Validate generated OpenAPI spec file
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: rui314/setup-mold@v1
+        with: { make-default: true }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable 2 weeks ago }
+      - uses: arduino/setup-protoc@v3.0.0
+        with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: cargo run -p openapi --features v1
+        env: { CARGO_BUILD_JOBS: 3 }
+      - run: cargo run -p openapi --features v2
+        env: { CARGO_BUILD_JOBS: 3 }
+      - uses: actions/setup-node@v6.5.0
+        with: { node-version: "24" }
+      - run: npx --yes @apidevtools/swagger-cli@4.0.4 validate ./api-reference/v1/openapi_spec_v1.json
+      - run: npx --yes @apidevtools/swagger-cli@4.0.4 validate ./api-reference/v2/openapi_spec_v2.json
+      - name: The committed OpenAPI spec files must match the generated ones
+        run: git diff --exit-code -- api-reference/v1/openapi_spec_v1.json api-reference/v2/openapi_spec_v2.json
+
+  wasm:
+    name: Check wasm build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable 2 weeks ago }
+      - uses: taiki-e/install-action@v2.90.8
+        with: { tool: wasm-pack, checksum: true }
+      - run: make euclid-wasm
+      - run: make payment-link-wasm
+
+  connector-tests:
+    name: Connector unit tests and sandbox tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: rui314/setup-mold@v1
+        with: { make-default: true }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable 2 weeks ago }
+      - uses: arduino/setup-protoc@v3.0.0
+        with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: Unit tests (hyperswitch_connectors)
+        run: cargo test -p hyperswitch_connectors --features v1 --lib -- "connectors::${{ inputs.connector }}::"
+        env: { CARGO_BUILD_JOBS: 3 }
+      - name: Connector auth file
+        env:
+          TENSORUSTPAY_API_KEY: ${{ secrets.TENSORUSTPAY_TEST_API_KEY }}
+        run: |
+          printf '[tensorustpay]\napi_key="%s"\n' "$TENSORUSTPAY_API_KEY" > "$RUNNER_TEMP/connector_auth.toml"
+          echo "CONNECTOR_AUTH_FILE_PATH=$RUNNER_TEMP/connector_auth.toml" >> "$GITHUB_ENV"
+      - name: Sandbox tests (router connector tests, live API)
+        run: cargo test --package router --test connectors -- "${{ inputs.connector }}::" --test-threads=1
+        env: { CARGO_BUILD_JOBS: 3 }
