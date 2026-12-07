@@ -359,6 +359,18 @@ fn count_retries(attempts: &[api_payments::PaymentAttemptResponse]) -> usize {
     retries.saturating_sub(1)
 }
 
+/// Whether `made_at` is inside the invoice's grace window: before `billing_started_at` plus
+/// `grace_period_days`.
+fn is_within_grace_window(
+    made_at: time::PrimitiveDateTime,
+    billing_started_at: time::PrimitiveDateTime,
+    grace_period_days: u16,
+) -> bool {
+    billing_started_at
+        .checked_add(time::Duration::days(i64::from(grace_period_days)))
+        .is_some_and(|grace_window_end| made_at < grace_window_end)
+}
+
 impl RevenueRecoveryInvoice {
     pub async fn get_or_create_custom_recovery_intent(
         data: api_models::payments::RecoveryPaymentsCreate,
@@ -1078,6 +1090,35 @@ impl RevenueRecoveryAttempt {
             .await;
         }
 
+        let customer_attempt_failure =
+            if recovery_attempt.attempt_status.is_terminal_status() && !is_merchant_initiated {
+                self.find_failure_before_customer_attempt(
+                    state,
+                    platform,
+                    profile,
+                    payment_intent,
+                    connector_details,
+                    recovery_attempt.created_at,
+                )
+                .await
+            } else {
+                None
+            };
+        let is_paid_in_full =
+            recovery_attempt.attempt_status == common_enums::AttemptStatus::Charged;
+        if let Some(failure) = customer_attempt_failure {
+            match retry_stats::RetryOutcomeEvent::from_customer_attempt(
+                failure,
+                recovery_attempt.created_at,
+                is_paid_in_full,
+            ) {
+                Some(event) => event.record(state).await,
+                None => logger::info!(
+                    "customer payment not counted: made 720 hours or more after the failure"
+                ),
+            }
+        }
+
         let response = (recovery_attempt, updated_recovery_intent);
 
         if let Err(error) = self
@@ -1337,6 +1378,109 @@ impl RevenueRecoveryAttempt {
         };
 
         Ok(payment_attempt_with_recovery_intent)
+    }
+
+    /// The grace days that bound the invoice's retries: the billing connector account's, or the
+    /// profile's when the merchant reports the transaction. `None` when they are not set or the
+    /// account cannot be read.
+    async fn get_invoice_grace_period_days(
+        state: &SessionState,
+        platform: &domain::Platform,
+        profile: &domain::Profile,
+        connector_details: &common_types::payments::RecoveryConnectorDetails,
+    ) -> Option<u16> {
+        match connector_details {
+            common_types::payments::RecoveryConnectorDetails::ReportedByMerchant { .. } => profile
+                .revenue_recovery_config
+                .as_ref()
+                .map(|retry_config| retry_config.grace_period_days),
+            common_types::payments::RecoveryConnectorDetails::ConnectorAccounts(accounts) => state
+                .accounts_store
+                .find_merchant_connector_account_by_id(
+                    &accounts.billing_connector_id,
+                    platform.get_processor().get_key_store(),
+                )
+                .await
+                .map_err(|error| {
+                    logger::error!(
+                        ?error,
+                        "failed to read the billing connector account for the invoice's grace \
+                         window"
+                    )
+                })
+                .ok()
+                .and_then(|billing_connector_account| {
+                    billing_connector_account.get_grace_period_days()
+                }),
+        }
+    }
+
+    /// The failure this transaction, a customer-initiated one made at `made_at`, came after: the
+    /// last failure stored on the invoice's card, when this transaction was made with that card,
+    /// after that failure and inside the invoice's grace window.
+    async fn find_failure_before_customer_attempt(
+        &self,
+        state: &SessionState,
+        platform: &domain::Platform,
+        profile: &domain::Profile,
+        payment_intent: &revenue_recovery::RecoveryPaymentIntent,
+        connector_details: &common_types::payments::RecoveryConnectorDetails,
+        made_at: time::PrimitiveDateTime,
+    ) -> Option<PreviousAttemptDetails> {
+        let Some(card) = self.0.processor_payment_method_token.as_deref() else {
+            logger::info!("customer payment not counted: it names no card");
+            return None;
+        };
+        let recovery_metadata = payment_intent
+            .feature_metadata
+            .as_ref()
+            .and_then(|feature_metadata| feature_metadata.revenue_recovery.as_ref());
+        let Some(billing_started_at) = recovery_metadata
+            .and_then(|recovery_metadata| recovery_metadata.invoice_billing_started_at_time)
+        else {
+            logger::info!("customer payment not counted: the invoice has no billing start yet");
+            return None;
+        };
+        let invoice_card = recovery_metadata.map(|recovery_metadata| {
+            recovery_metadata
+                .billing_connector_payment_details
+                .payment_processor_token
+                .as_str()
+        });
+        if invoice_card != Some(card) {
+            logger::info!(
+                "customer payment not counted: made with another card than the invoice's"
+            );
+            return None;
+        }
+        let Some(grace_period_days) =
+            Self::get_invoice_grace_period_days(state, platform, profile, connector_details).await
+        else {
+            logger::info!("customer payment not counted: the invoice's grace period is not set");
+            return None;
+        };
+        if !is_within_grace_window(made_at, billing_started_at, grace_period_days) {
+            logger::info!(
+                %billing_started_at,
+                grace_period_days,
+                "customer payment not counted: made after the invoice's grace window"
+            );
+            return None;
+        }
+
+        let failure = RedisTokenManager::get_previous_attempt_details(
+            state,
+            &self.0.connector_customer_id,
+            Some(card),
+        )
+        .await
+        .filter(|failure| failure.attempted_at < made_at);
+        if failure.is_none() {
+            logger::info!(
+                "customer payment not counted: the invoice's card has no failure stored before it"
+            );
+        }
+        failure
     }
 
     /// Store payment processor tokens in Redis for retry management
