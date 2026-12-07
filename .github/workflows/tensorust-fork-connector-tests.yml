@@ -39,6 +39,20 @@ jobs:
           --health-retries 5
         ports:
           - 6379:6379
+      # As in upstream's cypress-tests-runner.yml: the router's test AppState opens a Postgres pool.
+      postgres:
+        image: "public.ecr.aws/docker/library/postgres:alpine"
+        env:
+          POSTGRES_USER: db_user
+          POSTGRES_PASSWORD: db_pass
+          POSTGRES_DB: hyperswitch_db
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
@@ -50,6 +64,19 @@ jobs:
         with: { toolchain: stable 2 weeks ago }
       - uses: arduino/setup-protoc@v3.0.0
         with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: diesel_cli@2.3.14
+      - uses: taiki-e/install-action@v2.90.8
+        with:
+          tool: just
+      - name: Run database migrations
+        env:
+          DATABASE_URL: postgres://db_user:db_pass@localhost:5432/hyperswitch_db
+        run: just migrate run --locked-schema
       - name: Unit tests (hyperswitch_connectors)
         run: cargo test -p hyperswitch_connectors --features "v1,frm,payouts,revenue_recovery" --lib -- "connectors::${{ inputs.connector }}::"
         env: { CARGO_BUILD_JOBS: 3 }
