@@ -54,7 +54,8 @@ pub struct PaymentProcessorTokenStatus {
     pub account_update_history: Option<Vec<AccountUpdateHistoryRecord>>,
     /// Previous Decision threshold for selecting the best slot
     pub decision_threshold: Option<f64>,
-    /// The card's last merchant-initiated transaction when it failed, none when it was charged
+    /// The card's last merchant-initiated transaction when it failed, none when it was charged or
+    /// none was recorded; `last_merchant_transaction_at` tells these apart
     #[serde(default, deserialize_with = "deserialize_or_none")]
     pub previous_attempt_details: Option<PreviousAttemptDetails>,
     /// When the card's last merchant-initiated transaction was made
@@ -64,17 +65,22 @@ pub struct PaymentProcessorTokenStatus {
 
 impl PaymentProcessorTokenStatus {
     /// Writes a merchant-initiated transaction made at `transaction_at` to the card: `failure`, none
-    /// for a charge, becomes its last failure, unless the card holds a later transaction.
+    /// for a charge, becomes its last failure, unless the card holds a later transaction. Times
+    /// later than now are recorded as now.
     fn record_merchant_transaction(
         &mut self,
         failure: Option<PreviousAttemptDetails>,
         transaction_at: PrimitiveDateTime,
     ) {
+        let transaction_at = transaction_at.min(date_time::now());
         let is_latest = self
             .last_merchant_transaction_at
             .is_none_or(|stored_at| transaction_at >= stored_at);
         if is_latest {
-            self.previous_attempt_details = failure;
+            self.previous_attempt_details = failure.map(|failure| PreviousAttemptDetails {
+                attempted_at: failure.attempted_at.min(transaction_at),
+                ..failure
+            });
             self.last_merchant_transaction_at = Some(transaction_at);
         }
     }
@@ -128,14 +134,16 @@ impl PreviousAttemptDetails {
 /// What a write of a stored card's record does to the card's last failure
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastFailureWrite {
-    /// The write's failure replaces it, or a write without one clears it
+    /// The write's failure replaces it, or a write without one clears it, when the write's
+    /// transaction is at least as new as the card's last merchant-initiated transaction
     Update,
     /// It stays as stored
     Keep,
 }
 
 impl LastFailureWrite {
-    /// Only a merchant-initiated transaction changes its card's last failure.
+    /// Only a merchant-initiated transaction changes its card's last failure. A caller whose
+    /// transaction has no known outcome passes `Keep`.
     pub fn for_transaction(is_merchant_initiated: bool) -> Self {
         if is_merchant_initiated {
             Self::Update
@@ -689,7 +697,8 @@ impl RedisTokenManager {
     }
 
     /// Writes `token_data` over the stored record of its card: the error code and the decline and
-    /// active flags only when the write is newer than the record.
+    /// active flags only when the write is newer than the record, and the last failure as
+    /// `last_failure_write` says.
     fn merge_into_stored_token(
         existing_token: &mut PaymentProcessorTokenStatus,
         token_data: &PaymentProcessorTokenStatus,
@@ -790,18 +799,18 @@ impl RedisTokenManager {
                 )
             })
             .or_else(|| {
-                let token_data = match last_failure_write {
-                    LastFailureWrite::Update => PaymentProcessorTokenStatus {
-                        last_merchant_transaction_at: token_data.modified_at,
-                        ..token_data
-                    },
-                    LastFailureWrite::Keep => PaymentProcessorTokenStatus {
-                        previous_attempt_details: None,
-                        last_merchant_transaction_at: None,
-                        ..token_data
-                    },
+                let failure = token_data.previous_attempt_details;
+                let mut new_token = PaymentProcessorTokenStatus {
+                    previous_attempt_details: None,
+                    last_merchant_transaction_at: None,
+                    ..token_data
                 };
-                token_map.insert(token_id.clone(), token_data);
+                if let (LastFailureWrite::Update, Some(transaction_at)) =
+                    (last_failure_write, new_token.modified_at)
+                {
+                    new_token.record_merchant_transaction(failure, transaction_at);
+                }
+                token_map.insert(token_id.clone(), new_token);
                 None
             });
 

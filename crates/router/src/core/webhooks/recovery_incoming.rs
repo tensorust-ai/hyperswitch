@@ -1361,6 +1361,17 @@ impl RevenueRecoveryAttempt {
             error_code.is_some(),
         );
 
+        let is_outcome_known = previous_attempt_details.is_some()
+            || matches!(
+                recovery_attempt.attempt_status,
+                common_enums::AttemptStatus::Charged | common_enums::AttemptStatus::PartialCharged
+            );
+        let last_failure_write = if is_merchant_initiated && is_outcome_known {
+            LastFailureWrite::Update
+        } else {
+            LastFailureWrite::Keep
+        };
+
         let attempt_id = recovery_attempt.attempt_id.clone();
         let token_unit = PaymentProcessorTokenStatus {
             error_code,
@@ -1397,7 +1408,7 @@ impl RevenueRecoveryAttempt {
             state,
             &connector_customer_id,
             token_unit,
-            LastFailureWrite::for_transaction(is_merchant_initiated),
+            last_failure_write,
         )
         .await
         .change_context(errors::RevenueRecoveryError::RevenueRecoveryRedisInsertFailed)
