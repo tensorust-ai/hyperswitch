@@ -70,13 +70,13 @@ jobs:
       - uses: taiki-e/install-action@v2.90.8
         with:
           tool: diesel_cli@2.3.14
-      - uses: taiki-e/install-action@v2.90.8
-        with:
-          tool: just
       - name: Run database migrations
         env:
           DATABASE_URL: postgres://db_user:db_pass@localhost:5432/hyperswitch_db
-        run: just migrate run --locked-schema
+        # Apply the migrations only; schema.rs regeneration (diesel.toml print_schema + patch) is not needed for tests.
+        run: |
+          : > "$RUNNER_TEMP/diesel.toml"
+          diesel migration run --database-url "$DATABASE_URL" --migration-dir migrations --config-file "$RUNNER_TEMP/diesel.toml"
       - name: Unit tests (hyperswitch_connectors)
         run: cargo test -p hyperswitch_connectors --features "v1,frm,payouts,revenue_recovery" --lib -- "connectors::${{ inputs.connector }}::"
         env: { CARGO_BUILD_JOBS: 3 }
