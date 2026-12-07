@@ -14,6 +14,7 @@ use crate::{
     consts,
     core::{payments::helpers, revenue_recovery::types::REVENUE_RECOVERY},
     routes::SessionState,
+    types::storage::revenue_recovery_redis_operation::PreviousAttemptDetails,
 };
 
 pub struct RetryOutcomeEvent {
@@ -30,8 +31,9 @@ impl RetryOutcomeEvent {
         issuer_dim: Dim<String>,
         success: bool,
         created_at: PrimitiveDateTime,
+        previous_failure_at: Option<PrimitiveDateTime>,
     ) -> Self {
-        let slots = EventSlots::from_utc(created_at);
+        let slots = EventSlots::from_utc(created_at, previous_failure_at);
         let delta = StatsDelta::for_event(slots, success);
 
         Self {
@@ -41,27 +43,44 @@ impl RetryOutcomeEvent {
         }
     }
 
-    /// Build an event from the retry's freshly resolved attempt and the previous
-    /// attempt's standardised error code, resolved once at ingestion time (see
-    /// [`resolve_standardised_error_code`]) and carried on the workflow tracking data, so
-    /// the recorder never re-reads the previous attempt from the payments store. A `None`
-    /// code maps to the `Unknown` error-code dimension.
+    /// Build an event from the retry's attempt, its card's last failure before it, read off the
+    /// card record before this retry's result is written to it, and the error code the retry task
+    /// carries.
     pub fn from_attempt(
         payment_attempt: &PaymentAttempt,
-        standardised_error_code: Option<StandardisedCode>,
+        card_last_failure: Option<PreviousAttemptDetails>,
+        task_error_code: Option<StandardisedCode>,
         success: bool,
     ) -> Self {
-        Self::from_retry_outcome(payment_attempt.created_at, standardised_error_code, success)
+        Self::from_retry_outcome(
+            payment_attempt.created_at,
+            card_last_failure,
+            task_error_code,
+            success,
+        )
     }
 
-    /// Build an event from when a retry ran, the previous attempt's standardised error code and
-    /// whether the retry succeeded. A `None` code maps to the `Unknown` error-code dimension.
+    /// Build an event from when a retry ran, its card's last failure before it and whether the
+    /// retry succeeded. That failure's code is the error-code dimension, and its time sets
+    /// `delta_hours`. Without such a failure (the card's last merchant transaction was charged,
+    /// none was recorded, or the stored failure is later than the retry), the retry takes
+    /// `fallback_error_code` and adds nothing to `delta_hours`. The dimension is `Unknown` when
+    /// there is no code either way. A retry time later than now is taken as now, as the card's
+    /// failure time is.
     pub fn from_retry_outcome(
         created_at: PrimitiveDateTime,
-        standardised_error_code: Option<StandardisedCode>,
+        card_last_failure: Option<PreviousAttemptDetails>,
+        fallback_error_code: Option<StandardisedCode>,
         success: bool,
     ) -> Self {
-        let error_code_dim = match standardised_error_code {
+        let created_at = created_at.min(common_utils::date_time::now());
+        let card_last_failure =
+            card_last_failure.filter(|failure| failure.attempted_at <= created_at);
+        let error_code = match card_last_failure {
+            Some(failure) => failure.standardised_error_code,
+            None => fallback_error_code,
+        };
+        let error_code_dim = match error_code {
             Some(code) => Dim::Val(code),
             None => Dim::Unknown,
         };
@@ -71,6 +90,7 @@ impl RetryOutcomeEvent {
             Dim::Unknown,
             success,
             created_at,
+            card_last_failure.map(|failure| failure.attempted_at),
         )
     }
 }
