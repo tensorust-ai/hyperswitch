@@ -28,6 +28,17 @@ jobs:
   connector-tests:
     name: Connector unit tests and sandbox tests
     runs-on: ubuntu-latest
+    # Same service as upstream's connector sanity tests (.github/workflows/archive/connector-sanity-tests.yml).
+    services:
+      redis:
+        image: redis
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
