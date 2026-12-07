@@ -36,26 +36,7 @@ jobs:
         with: { toolchain: nightly, components: rustfmt }
       - run: cargo +nightly fmt --all --check
 
-  typos:
-    name: Spell check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
-      - uses: crate-ci/typos@master
-      - uses: crate-ci/typos@v1.48.0
-        with:
-          files: |
-            api-reference/
-            crates/api_models/
-            crates/common_utils/
-            crates/common_enums/
-            crates/diesel_models/
-            migrations/
-            v2_migrations/
-            v2_compatible_migrations/
-            config/
-            docs/
+  # Spell check: see tensorust-fork-typos.yml (upstream main itself fails the whole-repo typos run).
 
   check-msrv:
     name: Check compilation on MSRV toolchain
