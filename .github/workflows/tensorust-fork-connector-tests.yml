@@ -1,0 +1,53 @@
+# Connector unit tests (hyperswitch_connectors, with the feature set the router builds it with) and the connector's
+# sandbox tests (crates/router/tests/connectors, against the live API with a test store key from secrets).
+name: tensorust-fork-connector-tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to test
+        required: true
+      connector:
+        description: Connector whose tests to run
+        required: true
+        default: tensorustpay
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  RUST_BACKTRACE: short
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  connector-tests:
+    name: Connector unit tests and sandbox tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
+      - uses: rui314/setup-mold@v1
+        with: { make-default: true }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable 2 weeks ago }
+      - uses: arduino/setup-protoc@v3.0.0
+        with: { repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: Unit tests (hyperswitch_connectors)
+        run: cargo test -p hyperswitch_connectors --features "v1,frm,payouts,revenue_recovery" --lib -- "connectors::${{ inputs.connector }}::"
+        env: { CARGO_BUILD_JOBS: 3 }
+      - name: Connector auth file
+        env:
+          TENSORUSTPAY_API_KEY: ${{ secrets.TENSORUSTPAY_TEST_API_KEY }}
+        run: |
+          printf '[tensorustpay]\napi_key="%s"\n' "$TENSORUSTPAY_API_KEY" > "$RUNNER_TEMP/connector_auth.toml"
+          echo "CONNECTOR_AUTH_FILE_PATH=$RUNNER_TEMP/connector_auth.toml" >> "$GITHUB_ENV"
+      - name: Sandbox tests (router connector tests, live API)
+        run: cargo test --package router --test connectors -- "${{ inputs.connector }}::" --test-threads=1
+        env: { CARGO_BUILD_JOBS: 3 }
