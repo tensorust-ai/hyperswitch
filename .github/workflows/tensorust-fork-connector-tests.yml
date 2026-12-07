@@ -86,6 +86,8 @@ jobs:
         run: |
           printf '[tensorustpay]\napi_key="%s"\n' "$TENSORUSTPAY_API_KEY" > "$RUNNER_TEMP/connector_auth.toml"
           echo "CONNECTOR_AUTH_FILE_PATH=$RUNNER_TEMP/connector_auth.toml" >> "$GITHUB_ENV"
+      - name: Config files where the router test harness looks for them (cwd is crates/router)
+        run: ln -s ../../config crates/router/config
       - name: Sandbox tests (router connector tests, live API)
         run: cargo test --package router --test connectors -- "${{ inputs.connector }}::" --test-threads=1
         env: { CARGO_BUILD_JOBS: 3 }
